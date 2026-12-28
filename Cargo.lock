@@ -428,6 +428,7 @@ name = "dybw-native"
 version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
+ "bytes",
  "dybw-core",
  "futures-util",
  "rand",

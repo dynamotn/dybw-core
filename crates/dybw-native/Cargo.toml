@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.104"
+bytes = "1.12.1"
 dybw-core = { path = "../dybw-core" }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 rand = "0.10.3"
