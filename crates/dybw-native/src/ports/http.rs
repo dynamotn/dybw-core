@@ -8,14 +8,16 @@ pub struct HttpPort {
 
 impl HttpPort {
     pub fn new() -> Result<Self, PortError> {
-        Self::with_idle_limit(Duration::from_secs(30))
+        Self::with_limits(Duration::from_secs(30), Duration::from_secs(300))
     }
 
-    /// `idle` bounds the wait for the response's headers and then each gap between two reads of its body, never the
-    /// whole transfer: a large `/sync` on a slow link takes as long as it needs.
-    fn with_idle_limit(idle: Duration) -> Result<Self, PortError> {
+    /// `idle` bounds the wait for the response's headers and then each gap between two reads of its body, so a large
+    /// `/sync` on a slow link is not cut off while it moves; `total` bounds the whole request, so a server that
+    /// trickles bytes cannot hold a call forever.
+    fn with_limits(idle: Duration, total: Duration) -> Result<Self, PortError> {
         let client = reqwest::Client::builder()
             .read_timeout(idle)
+            .timeout(total)
             .connect_timeout(Duration::from_secs(10))
             // A redirect could carry the API key to another host.
             .redirect(reqwest::redirect::Policy::none())
@@ -132,7 +134,7 @@ mod tests {
     #[tokio::test]
     async fn a_slow_body_passes_and_a_stalled_answer_fails() {
         let idle = Duration::from_secs(1);
-        let http = HttpPort::with_idle_limit(idle).unwrap();
+        let http = HttpPort::with_limits(idle, idle * 60).unwrap();
         // Two seconds in all, never one without a byte.
         let mut parts = vec![&b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"[..]];
         parts.extend([&b"x"[..]; 9]);
@@ -145,6 +147,18 @@ mod tests {
             let e = sent.expect("the port gives up on its own").err().unwrap();
             assert!(e.0.starts_with("network: "), "{e}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_trickling_body_ends_at_the_total_limit() {
+        let (idle, total) = (Duration::from_secs(10), Duration::from_secs(1));
+        let http = HttpPort::with_limits(idle, total).unwrap();
+        // Four seconds of body, a byte every 100 ms: the idle limit never ends it.
+        let mut parts = vec![&b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n"[..]];
+        parts.extend([&b"x"[..]; 40]);
+        let (url, _open) = serve_slowly(parts, total / 10).await;
+        let e = http.send(get(url, 40)).await.err().unwrap();
+        assert!(e.0.starts_with("network: "), "{e}");
     }
 
     fn get(url: String, max_body: usize) -> HttpRequest {
