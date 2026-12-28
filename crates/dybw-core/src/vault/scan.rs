@@ -219,7 +219,17 @@ pub(crate) fn is_blob(cipher: &Value) -> bool {
         .filter(|d| {
             serde_json::from_str::<BTreeMap<String, IgnoredAny>>(d).is_ok_and(|o| o.contains_key("format_version"))
         })
-        .is_some_and(|d| serde_json::from_str::<Value>(d).is_ok())
+        .is_some_and(parses)
+}
+
+#[cfg(test)]
+thread_local!(pub(super) static FULL_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// Whether `Value` accepts `data`, which builds all of it.
+fn parses(data: &str) -> bool {
+    #[cfg(test)]
+    FULL_PARSES.with(|n| n.set(n.get() + 1));
+    serde_json::from_str::<Value>(data).is_ok()
 }
 
 /// Unix milliseconds; at or before the epoch counts as undated, as bwss.

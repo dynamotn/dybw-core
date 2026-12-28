@@ -682,6 +682,15 @@ fn the_blob_probe_agrees_with_a_full_parse() {
     }
 }
 
+#[test]
+fn only_data_with_the_blob_key_is_parsed_in_full() {
+    for (data, parses) in [(r#"{"uri":"x","fields":[{"format_version":1}]}"#, 0), (r#"{"format_version":1}"#, 1)] {
+        scan::FULL_PARSES.set(0);
+        assert_eq!(scan::is_blob(&json!({ "data": data })), parses == 1, "{data}");
+        assert_eq!(scan::FULL_PARSES.get(), parses, "{data}");
+    }
+}
+
 fn bound(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(i, c)| ((*i).to_owned(), (*c).to_owned())).collect()
 }
