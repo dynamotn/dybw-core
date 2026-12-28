@@ -235,7 +235,8 @@ mod tests {
         let (x, json) = (temp_path(Path::new("/d/x")), temp_path(Path::new("/d/x.json")));
         let shown = |p: &Path| p.to_str().unwrap().to_owned();
         let own = |name: &str| format!("/d/{name}.tmp{}-", std::process::id());
-        assert!(shown(&x).starts_with(&own("x")) && shown(&json).starts_with(&own("x.json")), "{x:?} {json:?}");
+        assert!(shown(&x).starts_with(&own("x")));
+        assert!(shown(&json).starts_with(&own("x.json")));
         assert_ne!(x, temp_path(Path::new("/d/x")), "a second write of the same file");
     }
 
