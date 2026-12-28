@@ -8,9 +8,10 @@ use super::namespace::{Encodings, IdProblem, Namespace};
 use super::{Keys, Organizations};
 use crate::crypto::{CryptoError, SymmetricKey};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use zeroize::Zeroizing;
 
 pub(crate) const TYPE_LOGIN: u64 = 1;
@@ -94,9 +95,26 @@ pub enum Uninspectable {
 /// Largest cipher, as its JSON, that is read (ADR 0019).
 pub const MAX_CIPHER: usize = 1024 * 1024;
 
+/// Counts the bytes of the JSON written to it, keeps none, and stops the writer past `MAX_CIPHER`.
+struct JsonLength(usize);
+
+impl fmt::Write for JsonLength {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0 = self.0.saturating_add(s.len());
+        if self.0 > MAX_CIPHER { Err(fmt::Error) } else { Ok(()) }
+    }
+}
+
+/// The length of the cipher's JSON, counted no further than the write that passes `MAX_CIPHER`.
+pub(super) fn json_length(cipher: &Value) -> usize {
+    let mut n = JsonLength(0);
+    let _ = write!(n, "{cipher}");
+    n.0
+}
+
 /// Whether the cipher's JSON is longer than `MAX_CIPHER`.
 pub(crate) fn too_large(cipher: &Value) -> bool {
-    serde_json::to_vec(cipher).is_ok_and(|v| v.len() > MAX_CIPHER)
+    json_length(cipher) > MAX_CIPHER
 }
 
 /// A marked, readable item. No `Clone`; `Debug` shows neither the value nor tool field values.
@@ -196,8 +214,12 @@ pub(crate) fn is_blob(cipher: &Value) -> bool {
     cipher
         .get("data")
         .and_then(Value::as_str)
-        .and_then(|d| serde_json::from_str::<Value>(d).ok())
-        .is_some_and(|v| v.as_object().is_some_and(|o| o.contains_key("format_version")))
+        // The keys alone tell nearly every cipher apart without building its values. `IgnoredAny` lets through what
+        // `Value` refuses (`1e999`, a lone surrogate, deep nesting), so a hit is confirmed as the SDK parses it.
+        .filter(|d| {
+            serde_json::from_str::<BTreeMap<String, IgnoredAny>>(d).is_ok_and(|o| o.contains_key("format_version"))
+        })
+        .is_some_and(|d| serde_json::from_str::<Value>(d).is_ok())
 }
 
 /// Unix milliseconds; at or before the epoch counts as undated, as bwss.

@@ -634,6 +634,54 @@ fn cipher_of_exactly_1_mib_is_read() {
     assert!(matches!(k.scan(&sized(&k, scan::MAX_CIPHER)), Scan::Marked(_)));
 }
 
+#[test]
+fn the_length_check_stops_at_the_limit() {
+    let chunk = "a".repeat(1000);
+    let c = json!(vec![chunk.as_str(); 5000]);
+    let n = scan::json_length(&c);
+    assert!(n > scan::MAX_CIPHER && n <= scan::MAX_CIPHER + chunk.len(), "{n}");
+    // It counts what `to_vec` writes, escapes and non-ASCII included.
+    let c = json!({ "a\"\u{1}": ["ti\u{1ebf}ng", 1.5, -3, null, true, {}, []], "\u{1f511}": "\n\\/" });
+    assert_eq!(scan::json_length(&c), serde_json::to_vec(&c).unwrap().len());
+}
+
+#[test]
+fn the_blob_probe_agrees_with_a_full_parse() {
+    let deep = |n: usize| format!(r#"{{"format_version":1,"x":{}{}}}"#, "[".repeat(n), "]".repeat(n));
+    let cases = [
+        (r#"{"format_version":1}"#, true),
+        (r#"{"format_version":null}"#, true),
+        (r#" { "x" : {"y":[1,"\ud83d\udd11"]} , "format_version" : {} } "#, true),
+        (r#"{"format_version":1,"format_version":2}"#, true),
+        (r#"{"x":1,"x":2,"format_version":null}"#, true),
+        (r#"{"format\u005fversion":1}"#, true),
+        (r#"{"x":{"format_version":1}}"#, false),
+        (r#"{"Format_version":1}"#, false),
+        ("{}", false),
+        (r#"["format_version"]"#, false),
+        (r#"[{"format_version":1}]"#, false),
+        (r#""format_version""#, false),
+        ("null", false),
+        ("1", false),
+        ("", false),
+        (r#"{"format_version":1"#, false),
+        (r#"{"format_version":1}x"#, false),
+        (r#"{"format_version":1,}"#, false),
+        (r#"{"format_version":01}"#, false),
+        // Only the full parse refuses these.
+        (r#"{"format_version":1e999}"#, false),
+        (r#"{"format_version":1,"x":"\ud800"}"#, false),
+        (&deep(200), false),
+        (&deep(100), true),
+    ];
+    for (data, want) in cases {
+        let full = serde_json::from_str::<Value>(data)
+            .is_ok_and(|v| v.as_object().is_some_and(|o| o.contains_key("format_version")));
+        assert_eq!(full, want, "{data}");
+        assert_eq!(scan::is_blob(&json!({ "data": data })), want, "{data}");
+    }
+}
+
 fn bound(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(i, c)| ((*i).to_owned(), (*c).to_owned())).collect()
 }
