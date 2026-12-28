@@ -110,9 +110,8 @@ impl User {
     #[cfg(all(unix, not(target_os = "linux")))]
     pub fn current() -> std::io::Result<User> {
         use std::os::unix::fs::MetadataExt;
-        let (probe, file) = create_fresh(std::fs::OpenOptions::new().write(true).create_new(true), &mut || {
-            std::env::temp_dir().join(format!("dybw-uid-{}-{}", std::process::id(), unique()))
-        })?;
+        let mut name = || std::env::temp_dir().join(format!("dybw-uid-{}-{}", std::process::id(), unique()));
+        let (probe, file) = create_fresh(std::fs::OpenOptions::new().write(true).create_new(true), &mut name)?;
         let uid = file.metadata().map(|m| m.uid());
         let _ = std::fs::remove_file(&probe);
         Ok(User { uid: uid?, groups: None })
