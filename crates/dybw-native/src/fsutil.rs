@@ -2,42 +2,76 @@
 //! may write a file.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     write_atomic(path, data, 0o600)
 }
 
-/// The file `write_atomic` writes before it renames over `path`.
-pub(crate) fn temp_path(path: &Path) -> std::path::PathBuf {
-    path.with_extension(format!("tmp{}", std::process::id()))
+/// A number no other call in this process gets.
+fn unique() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Replaces `path` atomically with a file of permission bits `mode`.
+/// A new name beside `path` for the file `write_atomic` writes before it renames over `path`: no other write shares
+/// it, of this file or of another (the whole file name is kept, so `x` and `x.json` differ). A path without a file
+/// name is returned as it is: nothing can be created there.
+fn temp_path(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name() else { return path.to_owned() };
+    let mut name = name.to_owned();
+    name.push(format!(".tmp{}-{}", std::process::id(), unique()));
+    path.with_file_name(name)
+}
+
+/// Opens the first name of `next` that is not taken, which `options` must create anew. A taken one was left by a
+/// process that died with this pid, or is in use by one of another pid namespace: it is never opened or removed.
+fn create_fresh(
+    options: &std::fs::OpenOptions,
+    next: &mut dyn FnMut() -> PathBuf,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut left = 1000;
+    loop {
+        let path = next();
+        match options.open(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && left > 0 => left -= 1,
+            file => return file.map(|f| (path, f)),
+        }
+    }
+}
+
+/// Replaces `path` atomically with a file of permission bits `mode`. On an error `path` is as it was and nothing is
+/// left beside it.
 pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         create_private_dir(dir)?;
     }
-    let tmp = temp_path(path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
-        }
-        let mut f = opts.open(&tmp)?;
-        // The umask may have taken bits away: set exactly `mode`.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        }
-        f.write_all(data)?;
-        f.sync_all()?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
     }
-    std::fs::rename(&tmp, path)
+    let (tmp, file) = create_fresh(&opts, &mut || temp_path(path))?;
+    let written = fill(file, data, mode).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Writes `data` to the new file `f` and syncs it.
+fn fill(mut f: std::fs::File, data: &[u8], mode: u32) -> std::io::Result<()> {
+    // The umask may have taken bits away: set exactly `mode`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    f.write_all(data)?;
+    f.sync_all()
 }
 
 /// Creates `dir` (and its parents) with mode 0700, and tightens `dir`
@@ -76,9 +110,9 @@ impl User {
     #[cfg(all(unix, not(target_os = "linux")))]
     pub fn current() -> std::io::Result<User> {
         use std::os::unix::fs::MetadataExt;
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let (probe, file) =
-            create_probe(&std::env::temp_dir(), || COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed))?;
+        let (probe, file) = create_fresh(std::fs::OpenOptions::new().write(true).create_new(true), &mut || {
+            std::env::temp_dir().join(format!("dybw-uid-{}-{}", std::process::id(), unique()))
+        })?;
         let uid = file.metadata().map(|m| m.uid());
         let _ = std::fs::remove_file(&probe);
         Ok(User { uid: uid?, groups: None })
@@ -98,21 +132,6 @@ impl User {
         use std::os::unix::fs::MetadataExt;
         self.may_write(meta.mode(), meta.uid(), meta.gid())
     }
-}
-
-/// Creates a fresh probe file in `dir`, named by pid and `next()`; a name
-/// that is already taken is skipped, a few times.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn create_probe(dir: &Path, mut next: impl FnMut() -> u64) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
-    let mut last = None;
-    for _ in 0..8 {
-        let probe = dir.join(format!("dybw-uid-{}-{}", std::process::id(), next()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
-            file => return file.map(|f| (probe, f)),
-        }
-    }
-    Err(last.unwrap_or_else(|| std::io::Error::other("no probe name")))
 }
 
 #[cfg_attr(all(not(target_os = "linux"), not(test)), expect(dead_code, reason = "Linux only; tested everywhere"))]
@@ -193,19 +212,74 @@ mod tests {
         assert!(me.may_write_file(&std::fs::metadata(dir.path()).unwrap()));
     }
 
-    #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
-    fn the_uid_probe_skips_taken_names_and_gives_up_after_a_few() {
+    fn a_new_file_skips_taken_names_and_gives_up_after_many() {
         let dir = tempfile::tempdir().unwrap();
-        let name = |n: u64| dir.path().join(format!("dybw-uid-{}-{n}", std::process::id()));
-        std::fs::write(name(0), b"").unwrap();
-        std::fs::write(name(1), b"").unwrap();
+        let name = |n: u64| dir.path().join(n.to_string());
+        std::fs::write(name(0), b"theirs").unwrap();
+        std::fs::write(name(1), b"theirs").unwrap();
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         let mut n = 0..;
-        let (probe, _) = create_probe(dir.path(), || n.next().unwrap()).unwrap();
-        assert_eq!(probe, name(2));
-        let e = create_probe(dir.path(), || 0).unwrap_err();
+        let (path, _) = create_fresh(&opts, &mut || name(n.next().unwrap())).unwrap();
+        assert_eq!(path, name(2));
+        assert_eq!(std::fs::read(name(0)).unwrap(), b"theirs", "a taken file is untouched");
+        let e = create_fresh(&opts, &mut || name(0)).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
-        assert!(create_probe(&dir.path().join("missing"), || 9).is_err());
+        let e = create_fresh(&opts, &mut || dir.path().join("missing/x")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn no_two_writes_share_a_temporary_file() {
+        let (x, json) = (temp_path(Path::new("/d/x")), temp_path(Path::new("/d/x.json")));
+        let shown = |p: &Path| p.to_str().unwrap().to_owned();
+        let own = |name: &str| format!("/d/{name}.tmp{}-", std::process::id());
+        assert!(shown(&x).starts_with(&own("x")) && shown(&json).starts_with(&own("x.json")), "{x:?} {json:?}");
+        assert_ne!(x, temp_path(Path::new("/d/x")), "a second write of the same file");
+    }
+
+    #[test]
+    fn concurrent_writes_of_one_file_leave_one_of_them_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kdf-pin");
+        let threads: Vec<_> = (1..=8u8)
+            .map(|n| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    (0..20).try_for_each(|_| write_private(&path, &vec![n; 1000 * usize::from(n)]))
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        let got = std::fs::read(&path).unwrap();
+        let n = *got.first().unwrap();
+        assert_eq!(got, vec![n; 1000 * usize::from(n)]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file is left");
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_target_and_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        assert!(write_private(&target, b"x").is_err(), "a file cannot replace a directory");
+        assert!(target.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_gets_exactly_the_mode_asked_for() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        for mode in [0o666, 0o600] {
+            write_atomic(&path, b"x", mode).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+        }
     }
 
     #[cfg(all(unix, not(target_os = "linux")))]
