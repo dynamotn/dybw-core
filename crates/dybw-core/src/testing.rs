@@ -64,6 +64,33 @@ impl Random for SeededRandom {
     }
 }
 
+/// Shows `check` hostile input for a parser, the same on every run: random bytes, and each of `valid` cut short, with
+/// one byte changed and with one byte added.
+#[cfg(test)]
+pub(crate) fn hostile_inputs(seed: u64, valid: &[Vec<u8>], check: &mut dyn FnMut(&[u8])) {
+    let rng = SeededRandom::new(seed);
+    let below = |n: usize| {
+        let mut b = [0; 8];
+        let _ = rng.fill(&mut b);
+        usize::from_le_bytes(b) % n
+    };
+    for _ in 0..20_000 {
+        let mut bytes = vec![0; below(64)];
+        let _ = rng.fill(&mut bytes);
+        check(&bytes);
+    }
+    for good in valid {
+        for _ in 0..200 {
+            let at = below(good.len());
+            let (head, tail) = good.split_at(at);
+            let byte = below(256) as u8;
+            check(head);
+            check(&[head, &[byte], tail.get(1..).unwrap_or_default()].concat());
+            check(&[head, &[byte], tail].concat());
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct MemStorage(RefCell<HashMap<String, Vec<u8>>>);
 

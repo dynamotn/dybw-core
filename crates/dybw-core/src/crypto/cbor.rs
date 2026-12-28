@@ -345,4 +345,55 @@ mod tests {
              (Uint(7), Text(<redacted, 11 bytes>)), (Nint(8), Array([Bool(true), Null]))])"
         );
     }
+
+    /// A random value `decode` accepts: map keys are unique integers and texts.
+    fn random(rng: &crate::testing::SeededRandom, depth: usize) -> Cbor {
+        use crate::ports::Random;
+        let mut b = [0; 9];
+        rng.fill(&mut b).unwrap();
+        let [kind, size, n @ ..] = b;
+        // Every head width: 1, 2, 4 or 8 bytes of an argument.
+        let n = u64::from_le_bytes([n.as_slice(), &[0]].concat().try_into().unwrap()) >> (8 * (size % 8));
+        let len = usize::from(size % 5);
+        match kind % if depth < 5 { 8 } else { 6 } {
+            0 => Cbor::Uint(n),
+            1 => Cbor::Nint(n),
+            2 => Cbor::bytes(vec![size; usize::from(size) * 2]),
+            3 => Cbor::text("\u{1ebf}".repeat(usize::from(size))),
+            4 => Cbor::Bool(size % 2 == 0),
+            5 => Cbor::Null,
+            6 => Cbor::Array((0..len).map(|_| random(rng, depth + 1)).collect()),
+            _ => Cbor::Map(
+                (0..len)
+                    .map(|i| {
+                        let key = [Cbor::Uint(n + i as u64), Cbor::Nint(n + i as u64), Cbor::text(i.to_string())];
+                        (key.into_iter().nth(i % 3).unwrap(), random(rng, depth + 1))
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    #[test]
+    fn any_value_survives_a_round_trip_and_any_bytes_never_panic() {
+        let rng = crate::testing::SeededRandom::new(1);
+        let mut valid = Vec::new();
+        for _ in 0..500 {
+            let value = random(&rng, 0);
+            let bytes = encode(&value);
+            assert!(decode(&bytes).unwrap() == value);
+            assert_eq!(encoded_len(&value), bytes.len());
+            valid.push(bytes);
+        }
+        let mut accepted = 0;
+        crate::testing::hostile_inputs(2, &valid, &mut |bytes| {
+            // Whatever is accepted is a value like any other; its own encoding may be shorter than what was sent.
+            if let Ok(value) = decode(bytes) {
+                accepted += 1;
+                assert!(encoded_len(&value) <= bytes.len());
+                assert!(decode(&encode(&value)).unwrap() == value);
+            }
+        });
+        assert!(accepted > 10_000, "the damaged inputs reach past the first byte: {accepted}");
+    }
 }

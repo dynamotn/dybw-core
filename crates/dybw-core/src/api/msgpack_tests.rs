@@ -122,3 +122,34 @@ fn signalr_frames() {
     big[2] = 0x41;
     assert_eq!(split_signalr_frames(&big, 1 << 20), Err(MsgPackError::TooLarge));
 }
+
+#[test]
+fn any_bytes_never_panic() {
+    let mut valid: Vec<Vec<u8>> =
+        vectors().as_array().unwrap().iter().map(|c| unhex(c["hex"].as_str().unwrap())).collect();
+    // SignalR frames, one with a two-byte length.
+    valid.push(vec![2, 1, 2, 0, 1, 3, 0x83, 0, 7, 8, 9]);
+    // Headers no vector has: ext 8/16/32, fixext and each timestamp, array and map 16/32.
+    valid.extend([
+        vec![0xc7, 1, 5, 9],
+        vec![0xc8, 0, 1, 2, 7],
+        vec![0xc9, 0, 0, 0, 1, 2, 7],
+        vec![0xd6, 0xff, 1, 2, 3, 4],
+        vec![0xd7, 0xff, 1, 2, 3, 4, 5, 6, 7, 8],
+        [&[0xc7, 12, 0xff][..], &[0xfe; 12]].concat(),
+        vec![0xdc, 0, 2, 0xc0, 0xd3, 0x80, 0, 0, 0, 0, 0, 0, 0],
+        vec![0xdf, 0, 0, 0, 1, 0xd9, 1, b'a', 0xcb, 0x7f, 0xf8, 0, 0, 0, 0, 0, 0],
+    ]);
+    let (mut accepted, mut frames) = (0, 0);
+    crate::testing::hostile_inputs(3, &valid, &mut |bytes| {
+        accepted += usize::from(decode_msgpack(bytes).is_ok());
+        if let Ok(split) = split_signalr_frames(bytes, 32) {
+            assert!(split.iter().all(|f| f.len() <= 32));
+            // Each frame has a prefix of 1 to 5 bytes, and nothing is left over.
+            let body = split.iter().map(|f| f.len()).sum::<usize>();
+            assert!((body + split.len()..=body + 5 * split.len()).contains(&bytes.len()));
+            frames += split.len();
+        }
+    });
+    assert!(accepted > 1_000 && frames > 500, "the inputs reach past the first byte: {accepted}, {frames}");
+}
