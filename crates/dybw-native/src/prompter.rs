@@ -7,9 +7,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use dybw_core::vault::write::HistoryAnswer;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::Trust;
 
@@ -89,7 +89,60 @@ pub struct Prompter {
 struct Conversation {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    replies: Lines,
+}
+
+/// A pinentry's output line by line, read straight into one buffer that never grows and is wiped: a `BufReader`
+/// would keep the line of a PIN in a buffer of its own and free it as it is.
+struct Lines {
+    stdout: ChildStdout,
+    /// `MAX_REPLY + 1` bytes: the line `next` returned last, then what was read past it.
+    buf: Zeroizing<Vec<u8>>,
+    /// How many bytes of `buf` hold output.
+    used: usize,
+    /// The length of that last line, its line break included.
+    line: usize,
+}
+
+impl Lines {
+    fn new(stdout: ChildStdout) -> Self {
+        Lines { stdout, buf: Zeroizing::new(vec![0; MAX_REPLY + 1]), used: 0, line: 0 }
+    }
+
+    /// The next line, with its line break unless the output ended without one. The previous line is wiped first.
+    async fn next(&mut self) -> Result<&str, PromptError> {
+        self.buf.copy_within(self.line..self.used, 0);
+        let rest = self.used - self.line;
+        self.buf.get_mut(rest..self.used).unwrap_or_default().zeroize();
+        (self.used, self.line) = (rest, 0);
+        let mut seen = 0;
+        loop {
+            let new = self.buf.get(seen..self.used).unwrap_or_default();
+            if let Some(at) = new.iter().position(|&b| b == b'\n') {
+                self.line = seen + at + 1;
+                break;
+            }
+            seen = self.used;
+            let n = match self.buf.get_mut(self.used..).unwrap_or_default() {
+                // Full without a line break: too long, whatever comes next.
+                [] => 0,
+                free => self.stdout.read(free).await.map_err(io_error)?,
+            };
+            if n == 0 {
+                self.line = self.used;
+                break;
+            }
+            self.used += n;
+        }
+        if self.line == 0 {
+            return Err(PromptError::Protocol("prompter exited".into()));
+        }
+        if self.line > MAX_REPLY {
+            return Err(PromptError::Protocol("reply line too long".into()));
+        }
+        let line = self.buf.get(..self.line).unwrap_or_default();
+        std::str::from_utf8(line).map_err(|_| PromptError::Protocol("reply is not valid UTF-8".into()))
+    }
 }
 
 /// Characters that are not controls but still change what text looks like:
@@ -203,8 +256,8 @@ impl Conversation {
             .spawn()
             .map_err(|e| PromptError::Spawn(program.to_owned(), e))?;
         let stdin = child.stdin.take().ok_or(PromptError::Protocol("no stdin".into()))?;
-        let stdout = BufReader::new(child.stdout.take().ok_or(PromptError::Protocol("no stdout".into()))?);
-        let mut c = Conversation { child, stdin, stdout };
+        let replies = Lines::new(child.stdout.take().ok_or(PromptError::Protocol("no stdout".into()))?);
+        let mut c = Conversation { child, stdin, replies };
         match c.read_reply().await? {
             Reply::Ok(_) => Ok(c),
             Reply::Err(e) => Err(PromptError::Protocol(format!("greeting: {e}"))),
@@ -214,19 +267,7 @@ impl Conversation {
     async fn read_reply(&mut self) -> Result<Reply, PromptError> {
         let mut data: Option<Zeroizing<String>> = None;
         loop {
-            // One buffer, never grown: no stray copy of a PIN is left behind.
-            let mut buf = Zeroizing::new(Vec::with_capacity(MAX_REPLY + 1));
-            let limit = u64::try_from(MAX_REPLY + 1).unwrap_or(u64::MAX);
-            let n = (&mut self.stdout).take(limit).read_until(b'\n', &mut buf).await.map_err(io_error)?;
-            if n == 0 {
-                return Err(PromptError::Protocol("prompter exited".into()));
-            }
-            if n > MAX_REPLY {
-                return Err(PromptError::Protocol("reply line too long".into()));
-            }
-            let line =
-                std::str::from_utf8(&buf).map_err(|_| PromptError::Protocol("reply is not valid UTF-8".into()))?;
-            let line = line.trim_end_matches(['\r', '\n']);
+            let line = self.replies.next().await?.trim_end_matches(['\r', '\n']);
             if line == "OK" || line.starts_with("OK ") {
                 return Ok(Reply::Ok(data));
             }
@@ -707,6 +748,46 @@ mod tests {
         // OK without a D line: nothing was entered.
         let none = getpin_answers(dir.path(), "echo OK");
         assert!(matches!(none.password("d", None).await, Ok(None)));
+    }
+
+    /// The output of a shell `script`, as `Lines`.
+    fn lines_of(script: &str) -> (Child, Lines) {
+        let mut child = Command::new("sh").args(["-c", script]).stdout(Stdio::piped()).spawn().unwrap();
+        let lines = Lines::new(child.stdout.take().unwrap());
+        (child, lines)
+    }
+
+    #[tokio::test]
+    async fn a_pin_line_is_in_one_buffer_and_gone_from_it_with_the_next_line() {
+        // One write, so the lines after the PIN arrive with it; then a line in two writes, and one without its end.
+        let (_child, mut lines) = lines_of("printf 'D s3cret\\nOK\\nS a'; sleep 0.2; printf 'b\\nD last'");
+        let at = lines.buf.as_ptr();
+        assert_eq!(lines.next().await.unwrap(), "D s3cret\n");
+        // The PIN went from the pipe to this buffer: nothing else holds what was read past the line.
+        assert!(lines.buf.starts_with(b"D s3cret\nOK\nS a\0"));
+        assert_eq!(lines.next().await.unwrap(), "OK\n");
+        assert!(lines.buf.starts_with(b"OK\nS a\0"));
+        assert!(lines.buf.iter().skip(6).all(|&b| b == 0), "nothing of the PIN is left");
+        assert_eq!(lines.next().await.unwrap(), "S ab\n");
+        assert_eq!(lines.next().await.unwrap(), "D last", "the end of the output ends a line");
+        assert_eq!(error_of(lines.next().await).as_deref(), Some("prompter protocol error: prompter exited"));
+        assert_eq!((lines.buf.as_ptr(), lines.buf.capacity()), (at, MAX_REPLY + 1), "never moved or grown");
+        assert!(lines.buf.iter().all(|&b| b == 0));
+    }
+
+    #[tokio::test]
+    async fn the_longest_line_counts_its_line_break() {
+        let a = |n: usize| format!("head -c {n} /dev/zero | tr '\\0' a; echo; echo OK");
+        let (_child, mut lines) = lines_of(&a(MAX_REPLY - 1));
+        assert_eq!(lines.next().await.unwrap().len(), MAX_REPLY);
+        assert_eq!(lines.next().await.unwrap(), "OK\n");
+        // One byte more; and a full buffer is refused at once, while the program still runs.
+        for script in [a(MAX_REPLY), format!("head -c {} /dev/zero | tr '\\0' a; exec sleep 60", MAX_REPLY + 1)] {
+            let (mut child, mut lines) = lines_of(&script);
+            let e = tokio::time::timeout(LONG, lines.next()).await.map(error_of);
+            assert_eq!(e.unwrap().as_deref(), Some("prompter protocol error: reply line too long"));
+            child.start_kill().unwrap_or_default();
+        }
     }
 
     #[tokio::test]
