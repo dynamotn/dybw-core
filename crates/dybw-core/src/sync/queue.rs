@@ -6,7 +6,6 @@ use crate::api::{ApiError, Client};
 use crate::ports::{Clock, Http, Random};
 use crate::vault::scan::{
     MarkedItem, Noted, Scan, SkipReason, Uninspectable, ValueSource, duplicate_order, organization, scan_noting,
-    trashed,
 };
 use crate::vault::write::{
     FieldSet, HistoryQuestion, NewItem, Patch, ValueChange, WriteError, WriteRecord, record_write,
@@ -222,15 +221,28 @@ fn never_readable(u: Uninspectable, cipher: &Value) -> bool {
 /// `cipher_id`, §7 picks among the live ciphers carrying it (bwss `locate`). With no `cipher_id` and no such cipher, any personal
 /// cipher that cannot be read holds the op; every other case is a target that is gone. A `create` is held only by an
 /// unusable cipher whose marker names its id: one whose marker could not be read names none.
-fn find(ciphers: &[Value], ns: &Namespace, keys: &Keys, id: &str, cipher_id: Option<&str>, create: bool) -> Lookup {
+///
+/// A cipher that scans as unmarked leaves `ciphers`: it is no op's target, so the later ops of the flush need not
+/// decrypt its field names again. A server reply is pushed as a new entry, so it is always scanned.
+fn find(
+    ciphers: &mut Vec<Value>,
+    ns: &Namespace,
+    keys: &Keys,
+    id: &str,
+    cipher_id: Option<&str>,
+    create: bool,
+) -> Lookup {
     let mut held = false;
     let mut hinted: Option<Box<MarkedItem>> = None;
     let mut hint_held = false;
     let mut stuck = None;
     let mut winner: Option<Box<MarkedItem>> = None;
-    for c in ciphers.iter().filter(|c| !trashed(c)) {
+    ciphers.retain(|c| {
+        #[cfg(test)]
+        SCANS.with(|n| n.set(n.get() + 1));
         let mut noted = Noted::default();
         match scan_noting(c, ns, keys, &Organizations::All, &mut noted) {
+            Scan::Unmarked => return false,
             // The op's own cipher is the target, whatever §7 would pick: a forged clone cannot take it over.
             Scan::Marked(m) if m.id == id && cipher_id == Some(server_id(c)) => hinted = Some(m),
             // With duplicates the §7 winner is the item, as in the scan.
@@ -250,7 +262,8 @@ fn find(ciphers: &[Value], ns: &Namespace, keys: &Keys, id: &str, cipher_id: Opt
             }
             _ => {}
         }
-    }
+        true
+    });
     if let Some(h) = hinted {
         return Lookup::Found(h.cipher);
     }
@@ -266,6 +279,9 @@ fn find(ciphers: &[Value], ns: &Namespace, keys: &Keys, id: &str, cipher_id: Opt
         None => Lookup::Missing,
     }
 }
+
+#[cfg(test)]
+thread_local!(pub(super) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 fn server_id(cipher: &Value) -> &str {
     cipher.get("id").and_then(Value::as_str).unwrap_or_default()

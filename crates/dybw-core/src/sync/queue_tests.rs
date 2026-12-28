@@ -1,6 +1,6 @@
 //! The queue: the merges of bwss `runner.rs` and the flush against the scripted server of `write_tests`.
 
-use super::queue::{Step, classify};
+use super::queue::{SCANS, Step, classify};
 use super::write_tests::{B, Rig};
 use super::*;
 use crate::api::ApiError;
@@ -1261,4 +1261,39 @@ fn flush_until_shows_the_queue_after_every_op() {
     assert_eq!(strs(&report.done), ["x", "z"]);
     assert_eq!(seen, [vec!["patch z".to_owned()], vec![]]);
     assert!(queue.is_empty());
+}
+
+#[test]
+fn a_flush_scans_an_unmarked_cipher_once_and_a_server_reply_again() {
+    let mut r = Rig::new();
+    let c1 = r.item("c1", "x", "old");
+    // The user's own ciphers, among them ones no `(id, revisionDate)` tells apart: without an id, or sharing c1's.
+    let mut own = vec![r.note(REV, &[("other", "v", false)]); 20];
+    for (i, c) in own.iter_mut().enumerate().skip(2) {
+        c["id"] = json!(format!("u{i}"));
+    }
+    own[0]["id"] = json!("");
+    own[2]["deletedDate"] = json!(REV);
+    let mut ciphers = own;
+    ciphers.push(c1.clone());
+    let mut queue = vec![r.change(&c1, Some(b"new"))];
+    // The later ops of x read the first one's reply: a value change based on it, then the delete.
+    let mut reply = r.item("c1", "x", "new");
+    reply["revisionDate"] = json!("2026-03-03T00:00:00Z");
+    queue.push(r.change(&reply, Some(b"newer")));
+    queue.extend([create_op("y"), delete_of("c1", "x"), delete_of("c9", "gone")]);
+    for _ in 0..4 {
+        r.fake.echo();
+    }
+    r.fake.reply(200, json!({}));
+    SCANS.set(0);
+    let report = r.flush(&mut queue, &ciphers);
+    assert_eq!(strs(&report.done), ["x", "x", "y", "x", "gone"]);
+    assert!(report.kept.is_empty() && report.dropped.is_empty() && queue.is_empty());
+    assert_eq!(
+        r.log(),
+        ["Put /ciphers/c1", "Put /ciphers/c1", "Post /ciphers", "Put /ciphers/c1", "Put /ciphers/c1/delete"]
+    );
+    // All 21 for the first op, then only the tool's: x, x, x and y, y.
+    assert_eq!(SCANS.get(), 21 + 1 + 1 + 2 + 1);
 }
